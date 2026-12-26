@@ -197,3 +197,42 @@ fn single_structure_lanes_keep_other_lanes_and_replicates_fill_every_lane() {
         assert_eq!(got, format!("0x{expected:x}"), "{name}");
     }
 }
+
+#[test]
+fn simd_scalar_conversions_fabd_and_fccmp_execute_without_opaque() {
+    // fmov d0, x0; ucvtf d1, d0; fmov d2, x1; ucvtf d2, d2;
+    // fabd d0, d2, d1; fmov x0, d0; ret
+    let got = run_a64(
+        "ucvtf-fabd",
+        &[
+            0x9e67_0000, // fmov d0, x0
+            0x7e61_d801, // ucvtf d1, d0
+            0x9e67_0022, // fmov d2, x1
+            0x7e61_d842, // ucvtf d2, d2
+            0x7ee1_d440, // fabd d0, d2, d1
+            0x9e66_0000, // fmov x0, d0
+            RET,
+        ],
+        &["10", "3"],
+    );
+    assert_eq!(got, format!("0x{:x}", 7.0_f64.to_bits()));
+
+    // fmov d0, x0; ucvtf d0, d0; fmov d1, x1; ucvtf d1, d1;
+    // fcmp d0, d1; fccmp d0, d1, #0x8, vs; cset w0, mi; ret
+    // `vs` is false after `fcmp`, so `fccmp` writes fallback NZCV = 0x8 (N=1 -> mi).
+    let got = run_a64(
+        "fccmp-fallback",
+        &[
+            0x9e67_0000, // fmov d0, x0
+            0x7e61_d800, // ucvtf d0, d0
+            0x9e67_0021, // fmov d1, x1
+            0x7e61_d821, // ucvtf d1, d1
+            0x1e61_2000, // fcmp d0, d1
+            0x1e61_6408, // fccmp d0, d1, #0x8, vs
+            0x1a9f_57e0, // cset w0, mi
+            RET,
+        ],
+        &["10", "3"],
+    );
+    assert_eq!(got, "0x1");
+}

@@ -4662,6 +4662,25 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
     lift_function_with_leavew(graph, schema_version, false)
 }
 
+/// [`lift_function_for_schema`] for the emulator, enabling the AArch64
+/// conditional-compare (bit 69) and SIMD conversion / FABD (bit 74) layers.
+pub(crate) fn lift_function_for_emulate(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        None,
+    )
+}
+
 /// [`lift_function_for_schema`], with the arm64e.x1 words of profile bit 63
 /// lifted when `arm64e_x1` is set: the callee summaries of an arm64e.x1
 /// image (`callee_effects`), which no earlier build made.
