@@ -426,11 +426,11 @@ fn lift_aarch64_record_with_layers(
     lifted
 }
 
-/// The word of a Mach-O AArch64 record that semantic profile bit 74 lifts:
+/// The word of an AArch64 record that semantic profile bit 74 lifts:
 /// a single- or double-precision SIMD scalar or vector SCVTF, UCVTF,
 /// FCVTZS or FCVTZU (vector, integer), or FABD (Arm DDI 0602).
 fn simd_conversion_word(graph: &FunctionGraph, record: &InstructionRecord) -> Option<u32> {
-    (graph.format == "macho" && crate::aarch64::is_aarch64(&graph.architecture))
+    crate::aarch64::is_aarch64(&graph.architecture)
         .then(|| aarch64_system_word(record))
         .flatten()
         .filter(|&word| aarch64_ir::lift_simd_conversion(word).is_some())
@@ -465,10 +465,10 @@ fn read_graph_has_aarch64_simd_conversions(graph: &FunctionGraph, schema_version
             .any(|record| simd_conversion_word(graph, record).is_some())
 }
 
-/// The word of a single- or double-precision FCCMP or FCCMPE record of a
-/// Mach-O AArch64 graph (Arm DDI 0602, "FCCMP", "FCCMPE").
+/// The word of a single- or double-precision FCCMP or FCCMPE record of an
+/// AArch64 graph (Arm DDI 0602, "FCCMP", "FCCMPE").
 fn conditional_compare_word(graph: &FunctionGraph, record: &InstructionRecord) -> Option<u32> {
-    (graph.format == "macho" && crate::aarch64::is_aarch64(&graph.architecture))
+    crate::aarch64::is_aarch64(&graph.architecture)
         .then(|| aarch64_system_word(record))
         .flatten()
         .filter(|&word| aarch64_ir::is_conditional_compare(word))
@@ -9758,7 +9758,10 @@ mod conditional_compare_tests {
     /// `fcmp d0, d1; fccmp d0, d2, #0x8, vc; cset w0, mi; ret` in an arm64
     /// graph of `format`.
     fn graph(format: &str, fccmp: u32) -> FunctionGraph {
-        let words = [0x1e61_2000, fccmp, 0x1a9f_57e0, 0xd65f_03c0];
+        graph_words(format, &[0x1e61_2000, fccmp, 0x1a9f_57e0, 0xd65f_03c0])
+    }
+
+    fn graph_words(format: &str, words: &[u32]) -> FunctionGraph {
         let instructions = words
             .iter()
             .enumerate()
@@ -9873,23 +9876,23 @@ mod conditional_compare_tests {
         }
         let now = profile::current();
         let before = profile::before_a64_gaps();
-        let macho = graph("macho", FCCMP);
-        assert!(graph_has_aarch64_conditional_compares(
-            &macho,
-            now.ir_schema
-        ));
-        assert!(!graph_has_aarch64_conditional_compares(
-            &graph("elf", FCCMP),
-            now.ir_schema
-        ));
-        assert_eq!(
-            lift_function_for_profile(&macho, now).blocks[0].instructions[1].status,
-            LiftStatus::Exact
-        );
-        assert_eq!(
-            lift_function_for_profile(&macho, before).blocks[0].instructions[1].status,
-            LiftStatus::Opaque
-        );
+        for format in ["macho", "elf", "pe"] {
+            let g = graph(format, FCCMP);
+            assert!(
+                graph_has_aarch64_conditional_compares(&g, now.ir_schema),
+                "{format}"
+            );
+            assert_eq!(
+                lift_function_for_profile(&g, now).blocks[0].instructions[1].status,
+                LiftStatus::Exact,
+                "{format}"
+            );
+            assert_eq!(
+                lift_function_for_profile(&g, before).blocks[0].instructions[1].status,
+                LiftStatus::Opaque,
+                "{format}"
+            );
+        }
     }
 
     /// Under bit 69 the comparison prints by its condition and fallback
@@ -9897,17 +9900,76 @@ mod conditional_compare_tests {
     /// opaque, and a graph without one keeps the profile below the bit.
     #[test]
     fn fccmp_prints_its_condition_and_fallback_under_bit_69() {
-        let macho = graph("macho", FCCMP);
-        let after = run(&macho, &Context::current());
-        let before = run(&macho, &Context::for_profile(profile::before_a64_gaps()));
-        assert!(after.profile.has_a64_gaps());
-        assert!(!before.profile.has_a64_gaps());
-        let (before, after) = (before.decompilation.text(), after.decompilation.text());
-        assert!(after.contains("__aarch64_fccmp_vc_nzcv8_64"), "{after}");
-        assert!(!after.contains("opaque"), "{after}");
-        assert!(before.contains("opaque"), "{before}");
-        // fcmp; fcmp; cset; ret has no FCCMP and keeps the earlier profile.
-        let plain = graph("macho", 0x1e62_2000);
-        assert!(!run(&plain, &Context::current()).profile.has_a64_gaps());
+        for format in ["macho", "elf", "pe"] {
+            let g = graph(format, FCCMP);
+            let after = run(&g, &Context::current());
+            let before = run(&g, &Context::for_profile(profile::before_a64_gaps()));
+            assert!(after.profile.has_a64_gaps(), "{format}");
+            assert!(!before.profile.has_a64_gaps(), "{format}");
+            let (before, after) = (before.decompilation.text(), after.decompilation.text());
+            assert!(
+                after.contains("__aarch64_fccmp_vc_nzcv8_64"),
+                "{format}: {after}"
+            );
+            assert!(!after.contains("opaque"), "{format}: {after}");
+            assert!(before.contains("opaque"), "{format}: {before}");
+            // fcmp; fcmp; cset; ret has no FCCMP and keeps the earlier profile.
+            let plain = graph(format, 0x1e62_2000);
+            assert!(
+                !run(&plain, &Context::current()).profile.has_a64_gaps(),
+                "{format}"
+            );
+        }
+    }
+
+    /// Bit 74 lifts SIMD conversions and FABD across Mach-O, ELF and PE AArch64 graphs.
+    #[test]
+    fn simd_conversions_lift_and_decompile_across_formats() {
+        let now = profile::current();
+        let before = profile::before_simd_conversions();
+        // scvtf v0.2d, v1.2d; fabd v0.4s, v1.4s, v2.4s; ret
+        let words = [0x4e61_d820, 0x6ea2_d420, 0xd65f_03c0];
+        for format in ["macho", "elf", "pe"] {
+            let g = graph_words(format, &words);
+            assert!(
+                graph_has_aarch64_simd_conversions(&g, now.ir_schema),
+                "{format}"
+            );
+            let lifted_now = lift_function_for_profile(&g, now);
+            assert_eq!(
+                lifted_now.blocks[0].instructions[0].status,
+                LiftStatus::Exact,
+                "{format}"
+            );
+            assert_eq!(
+                lifted_now.blocks[0].instructions[1].status,
+                LiftStatus::Exact,
+                "{format}"
+            );
+            let lifted_before = lift_function_for_profile(&g, before);
+            assert_eq!(
+                lifted_before.blocks[0].instructions[0].status,
+                LiftStatus::Opaque,
+                "{format}"
+            );
+            assert_eq!(
+                lifted_before.blocks[0].instructions[1].status,
+                LiftStatus::Opaque,
+                "{format}"
+            );
+
+            let decompiled_now = run(&g, &Context::current());
+            assert!(decompiled_now.profile.has_simd_conversions(), "{format}");
+            let text_now = decompiled_now.decompilation.text();
+            assert!(!text_now.contains("opaque"), "{format}: {text_now}");
+
+            let decompiled_before = run(&g, &Context::for_profile(before));
+            assert!(
+                !decompiled_before.profile.has_simd_conversions(),
+                "{format}"
+            );
+            let text_before = decompiled_before.decompilation.text();
+            assert!(text_before.contains("opaque"), "{format}: {text_before}");
+        }
     }
 }
