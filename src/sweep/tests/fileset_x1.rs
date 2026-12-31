@@ -18,7 +18,8 @@ fn selected() -> Result<(Fixture, Snapshot)> {
 }
 
 // Prepare a V2 view under an explicit key. Ordinary preparation selects
-// v200. A v198 plan can only be made this way, as an earlier release did.
+// v200 with the request of one-function commands. A v198 plan, or a v200 plan
+// with the request it had before 0.2.6, can only be made this way.
 fn prepare_key(
     root: &Path,
     id: &str,
@@ -79,8 +80,10 @@ fn v200_requires_both_the_exact_fileset_key_and_the_matching_view() -> Result<()
         change(&mut bad);
         assert!(!valid_fileset_x1_key(&bad));
     }
-    // Under the v117 name only v200 may request the tag layer.
-    let v143 = SnapshotCpu::Other.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
+    // Under the v117 name only v200 may add the tag layer to a request of the
+    // name's own.
+    let v143 =
+        SnapshotCpu::Other.outputs_026_rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
     assert!(valid_fileset_x1_key(&v143));
     let mut tagged = v143.clone();
     tagged.semantic_profile |= 1 << 109;
@@ -99,11 +102,17 @@ fn v200_requires_both_the_exact_fileset_key_and_the_matching_view() -> Result<()
         assert!(prepare_ldg(root, &wrong.binary_id, limits).is_err());
     }
     let plan = prepare_ldg(root, &v2.binary_id, limits)?;
-    // Ordinary preparation of a V2 view selects the same v200 plan.
-    assert_eq!(
-        prepare_sweep(root, &v2.binary_id, limits)?.sweep_id,
-        plan.sweep_id
-    );
+    // Ordinary preparation of a V2 view selects v200 as well, with the
+    // request of one-function commands and the graphs that belong to it.
+    let shared = prepare_sweep(root, &v2.binary_id, limits)?;
+    let key = SnapshotCpu::FilesetX1.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
+    assert_eq!(shared.sweep_id, profile_id_for(limits, &key)?);
+    assert_ne!(shared.sweep_id, plan.sweep_id);
+    let runner = SweepRunner::open(root, &v2.binary_id, &shared.sweep_id)?;
+    assert!(runner.writable && runner.batched && runner.context.fileset_x1);
+    assert!(runner.context.analysis_profile == AnalysisProfile::Current);
+    assert!(runner.context.semantic_profile.has_aarch64_ldg());
+    drop(runner);
     let runner = SweepRunner::open(root, &v2.binary_id, &plan.sweep_id)?;
     assert!(runner.writable && runner.batched && runner.context.fileset_x1);
     assert!(runner.context.analysis_profile == AnalysisProfile::PreMachoUnwindRows);
@@ -140,7 +149,7 @@ fn v200_changes_only_ldg_graphs_and_reopens_both_pins_in_either_order() -> Resul
             let id = &view.binary_id;
             let prepare = |trial| {
                 if trial {
-                    prepare_sweep(root, id, limits)
+                    prepare_ldg(root, id, limits)
                 } else {
                     prepare_v198(root, id, limits)
                 }
@@ -277,7 +286,7 @@ fn v198_keeps_v117_rendering_and_excludes_v196_ordered_starts() -> Result<()> {
     let (name, cpu) = fileset_profile(&parent, 0)?;
     assert_eq!(name, MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
     assert_eq!(cpu, SnapshotCpu::Other);
-    let mut expected = cpu.rendering_key(name);
+    let mut expected = cpu.outputs_026_rendering_key(name);
     assert_eq!(
         expected.discovery.as_deref(),
         Some(MACHO_UNWIND_STARTS_DISCOVERY)
@@ -287,10 +296,8 @@ fn v198_keeps_v117_rendering_and_excludes_v196_ordered_starts() -> Result<()> {
     let plan = prepare_v198(root, id, limits)?;
     assert_ne!(plan.sweep_id, old_id);
     let fresh = prepare_sweep(root, id, limits)?;
-    assert_eq!(
-        fresh.sweep_id,
-        profile_id_for(limits, &fileset_x1_ldg_key())?
-    );
+    let shared = SnapshotCpu::FilesetX1.rendering_key(name);
+    assert_eq!(fresh.sweep_id, profile_id_for(limits, &shared)?);
     assert_ne!(fresh.sweep_id, plan.sweep_id);
     // v198 plans were made before bit 60, which the v143 key now carries.
     expected.semantic_profile &= !(1 << 60);
@@ -342,7 +349,7 @@ fn v198_rejects_other_handles_and_modes_before_discovery_and_resume() -> Result<
         ordinal: 0,
     };
     // Ordinary preparation selects v200, which shares v198's decoder checks.
-    let key = fileset_x1_ldg_key();
+    let key = SnapshotCpu::FilesetX1.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
     let sweep_id = profile_id_for(limits, &key)?;
     let manifest = sweep_dir(root, id, &sweep_id)?.join("manifest.json");
     for source in [wrong_parent(), wrong_mode()] {
@@ -563,13 +570,13 @@ fn v198_refuses_impossible_keys_even_with_matching_seals_and_ids() -> Result<()>
         let original = open_sweep(root, id, &plan.sweep_id)?.1;
         let key = original.profile.clone().unwrap();
         assert_eq!(key.semantic_profile & (1 << 109) != 0, v200);
-        assert!(writable_kernel_key(&key));
+        assert!(valid_fileset_x1_key(&key));
         // Toggling bit 109 also covers the other plan's discovery marker
         // with this plan's semantic profile.
         let changes: &[fn(&mut ProfileKey)] = &[
             |k| k.semantic_profile &= !(1 << 63),
             |k| k.semantic_profile &= !(1 << 117),
-            |k| k.discovery = Some(MACHO_UNWIND_STARTS_DISCOVERY.to_owned()),
+            |k| k.discovery = None,
             |k| k.name = MACHO_ARM64E_X1_SWEEP_PROFILE.to_owned(),
             |k| k.callee_sources = None,
             |k| k.ir_schema_version += 1,
@@ -579,7 +586,7 @@ fn v198_refuses_impossible_keys_even_with_matching_seals_and_ids() -> Result<()>
         for change in changes {
             let mut bad = key.clone();
             change(&mut bad);
-            assert!(!writable_kernel_key(&bad));
+            assert!(!valid_fileset_x1_key(&bad));
             let sid = profile_id_for(limits, &bad)?;
             let dir = sweep_dir(root, id, &sid)?;
             prepare_sweep_directories(root, id, &sid)?;
@@ -596,6 +603,30 @@ fn v198_refuses_impossible_keys_even_with_matching_seals_and_ids() -> Result<()>
             assert!(sweep_progress(root, id, &sid).is_err());
             assert!(read_sweep_page(root, id, &sid, 0, 1).is_err());
         }
+        // The discovery marker of ordinary arm64e members does not go with the
+        // request of v198. That of a new plan is the same for every view, so
+        // with this marker the key is one of theirs, and the run of the sweep
+        // refuses the image.
+        let mut other = key;
+        other.discovery = Some(MACHO_UNWIND_STARTS_DISCOVERY.to_owned());
+        assert_eq!(valid_fileset_x1_key(&other), v200);
+        if !v200 {
+            continue;
+        }
+        let sid = profile_id_for(limits, &other)?;
+        prepare_sweep_directories(root, id, &sid)?;
+        let dir = sweep_dir(root, id, &sid)?;
+        let path = dir.join("manifest.json");
+        link_sealed_plan(&dir, &path, id, &sid, other, original.discovery, false)?;
+        let error = SweepRunner::open(root, id, &sid)?
+            .run(1, || {
+                ImageSource::resolve_in_store(root, &view.path)?.open()
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("does not match the sweep"),
+            "{error:#}"
+        );
     }
     Ok(())
 }
@@ -622,10 +653,8 @@ fn detached_lookup_keeps_a_v198_plan_until_a_v200_plan_exists() -> Result<()> {
     fs::rename(&moved, &view.path)?;
     let fresh = prepare_sweep(root, id, limits)?;
     assert_ne!(fresh.sweep_id, old.sweep_id);
-    assert_eq!(
-        fresh.sweep_id,
-        profile_id_for(limits, &fileset_x1_ldg_key())?
-    );
+    let shared = SnapshotCpu::FilesetX1.rendering_key(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE);
+    assert_eq!(fresh.sweep_id, profile_id_for(limits, &shared)?);
     fs::rename(&view.path, &moved)?;
     assert_eq!(detached()?.sweep_id, fresh.sweep_id);
     // The v198 plan still answers with its own key and rows.

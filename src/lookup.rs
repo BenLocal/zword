@@ -587,6 +587,7 @@ pub fn open_image(
         ArtifactKind::Elf
         | ArtifactKind::Pe
         | ArtifactKind::Ne
+        | ArtifactKind::Mz
         | ArtifactKind::PsxExe
         | ArtifactKind::Gba
         | ArtifactKind::Xbe
@@ -1191,7 +1192,7 @@ fn decompile_at_keeping_with_entry_sync(
                 &image,
                 address,
                 limits,
-                analysis::AnalysisProfile::Current,
+                crate::rules::current().graph,
                 inferred_arm_mode,
             )?;
             drop(image);
@@ -1272,7 +1273,7 @@ fn publish_graph_and_decompilation(
         root,
         binary_id,
         &graph,
-        analysis::AnalysisProfile::Current,
+        crate::rules::current().graph,
         uniform_index_mode,
     )?;
     let graph_id = staged.artifact_id().to_owned();
@@ -2347,7 +2348,7 @@ mod tests {
             direct
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-call-cycles-v1")
+                .ends_with("+reachable-disassembly-outputs-027-v1")
         );
         let text: Vec<&str> = direct
             .decompilation
